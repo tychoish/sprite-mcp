@@ -68,6 +68,9 @@
 (require 'mcpkit)
 (require 'mcpkit-proxy)
 
+(declare-function sprite-protected-names "sprite-daemon")
+(declare-function sprite-cleanup-stale "sprite-daemon")
+
 ;;;; Customization and state
 
 (defcustom sprite-mcp-tools-default-timeout 30
@@ -117,26 +120,19 @@ Used by `sprite_restart' to re-apply the setup of a blank restarted daemon.")
 
 ;;;; Name resolution and self-protection
 
-(defun sprite-mcp-tools--protected-names ()
-  "Return the names of this instance and its parent, which must be left alone."
-  (let* ((own (sprite-instance-name))
-         (parts (sprite--parse-full-name own)))
-    (delq nil (list own
-                    (car parts)
-                    (bound-and-true-p server-name)))))
-
 (defun sprite-mcp-tools--resolve (name)
   "Resolve NAME (full or unique) to a full sprite name; refuse protected ones.
 Signals `user-error' when NAME is unknown or names this Emacs or its parent."
-  (when (member name (sprite-mcp-tools--protected-names))
-    (user-error "Refusing to operate on the current Emacs instance or its parent: %s"
-                name))
-  (sprite--discover-and-sync-registry)
-  (let ((full (sprite--resolve-name name)))
-    (when (member full (sprite-mcp-tools--protected-names))
+  (let ((protected (sprite-protected-names)))
+    (when (member name protected)
       (user-error "Refusing to operate on the current Emacs instance or its parent: %s"
-                  full))
-    full))
+                  name))
+    (sprite--discover-and-sync-registry)
+    (let ((full (sprite--resolve-name name)))
+      (when (member full protected)
+        (user-error "Refusing to operate on the current Emacs instance or its parent: %s"
+                    full))
+      full)))
 
 ;;;; Remote evaluation
 
@@ -417,7 +413,7 @@ service could not be started (the sprite stays usable through sprite_eval)."
         (user-error "name must be a short name without dots, spaces or slashes: %s" name))
       (when dir (sprite-mcp-tools--check-directory dir))
       (setq opts (sprite-mcp-tools--parse-options args))
-      (when (member name (sprite-mcp-tools--protected-names))
+      (when (member name (sprite-protected-names))
         (user-error "Refusing to use the name of the current instance or its parent: %s"
                     name))
       (let* ((s (sprite-create name :timeout timeout))
@@ -527,46 +523,9 @@ service could not be started (the sprite stays usable through sprite_eval)."
                                      :unique_name (sprite-unique-name s)
                                      :error (error-message-string err)))))
                     (seq-remove (lambda (s)
-                                  (member (sprite-name s) (sprite-mcp-tools--protected-names)))
+                                  (member (sprite-name s) (sprite-protected-names)))
                                 (sprite--running-list)))))
       (list :ok t :count (length entries) :sprites (vconcat entries)))))
-
-(defun sprite-mcp-tools--stale-reason (full)
-  "Return a reason string when state dir of FULL holds nothing but staleness.
-That is: no files, or only a DECOMMISSIONED marker.  Otherwise nil."
-  (let* ((dir (sprite-state-directory :full-name full))
-         (files (and (file-directory-p dir)
-                     (not (file-symlink-p (directory-file-name dir)))
-                     (directory-files dir nil directory-files-no-dot-files-regexp))))
-    (cond
-     ((not (file-directory-p dir)) nil)
-     ((file-symlink-p (directory-file-name dir)) nil)
-     ((null files) "empty")
-     ((equal files '("DECOMMISSIONED")) "decommissioned-marker-only"))))
-
-(defun sprite-mcp-tools--server-file-refused-p (file)
-  "Return non-nil when the TCP server FILE names a refused connection."
-  (when-let* ((line (with-temp-buffer
-                      (insert-file-contents file nil 0 80)
-                      (car (split-string (buffer-string) "\n"))))
-              ((string-match "\\`\\([^: ]+\\):\\([0-9]+\\)" line)))
-    (condition-case nil
-        (progn (delete-process
-                (make-network-process :name "sprite-stale-probe" :noquery t
-                                      :host (match-string 1 line)
-                                      :service (string-to-number (match-string 2 line))))
-               nil)
-      (file-error t))))
-
-(defun sprite-mcp-tools--stale-server-files ()
-  "Return server files in `server-auth-dir' whose connections are refused.
-Protected (current instance or parent) names are never returned."
-  (when (file-directory-p server-auth-dir)
-    (seq-filter
-     (lambda (f)
-       (and (not (member (file-name-nondirectory f) (sprite-mcp-tools--protected-names)))
-            (sprite-mcp-tools--server-file-refused-p f)))
-     (directory-files server-auth-dir t directory-files-no-dot-files-regexp))))
 
 (defun sprite-mcp-tools--cleanup-stale (args)
   "Handle `sprite_cleanup_stale' with ARGS.
@@ -574,35 +533,20 @@ Dry-run unless :dry_run is explicitly false."
   (sprite-mcp-tools--guard
     (let* ((dry-run (or (not (plist-member args :dry_run))
                         (not (memq (plist-get args :dry_run) '(nil :json-false)))))
-           found removed stale-files)
-      (dolist (full (sprite--discover-state-dirs))
-        (unless (or (member full (sprite-mcp-tools--protected-names))
-                    (sprite--running-p full))
-          (when-let* ((reason (sprite-mcp-tools--stale-reason full)))
-            (let* ((dir (sprite-state-directory :full-name full))
-                   (entry (list :name full :directory (expand-file-name dir)
-                         :reason reason)))
-              (push entry found)
-              (unless dry-run
-                (condition-case err
-                    (progn
-                      (when (equal reason "decommissioned-marker-only")
-                        (delete-file (expand-file-name "DECOMMISSIONED" dir)))
-                      (delete-directory dir)
-                      (sprite--registry-remove full)
-                      (mcpkit-proxy-unregister-route full)
-                      (remhash full sprite-mcp-tools--directories)
-                      (push entry removed))
-                  (error (setf (plist-get (car found) :error)
-                               (error-message-string err)))))))))
-      (let ((files (sprite-mcp-tools--stale-server-files)))
-        (unless dry-run (mapc #'delete-file files))
-        (setq stale-files files))
+           (res (sprite-cleanup-stale dry-run))
+           (found (plist-get res :found))
+           (removed (plist-get res :removed))
+           (stale-files (plist-get res :stale-server-files)))
+      (unless dry-run
+        (dolist (entry removed)
+          (let ((full (plist-get entry :name)))
+            (mcpkit-proxy-unregister-route full)
+            (remhash full sprite-mcp-tools--directories))))
       (list :ok t
             :dry_run (if dry-run t :json-false)
             :stale_server_files (vconcat stale-files)
-            :found (vconcat (nreverse found))
-            :removed (vconcat (nreverse removed))))))
+            :found (vconcat found)
+            :removed (vconcat removed)))))
 
 ;;;; Service and tool registration
 

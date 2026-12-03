@@ -346,6 +346,31 @@ Binds `services' (alist of full name to MCP port started), `running' (list of ru
         (sprite-mcp-tools--cleanup-stale '(:dry_run :json-false))
         (should (file-directory-p d))))))
 
+(ert-deftest sprite-mcp-tools/cleanup-unregisters-routes-and-skips-symlinks ()
+  (sprite-mcp-tools-test/with-env
+    (let* ((stale-dir (sprite-mcp-tools-test/make-dir "work.3.old" "DECOMMISSIONED"))
+           (sym-target (make-temp-file "sprite-mcp-sym-" t))
+           (sym-dir (directory-file-name (sprite-state-directory :full-name "work.4.sym"))))
+      (make-symbolic-link sym-target sym-dir)
+      (mcpkit-proxy-register-route "work.3.old" 9999)
+      (puthash "work.3.old" "/tmp/old" sprite-mcp-tools--directories)
+      (unwind-protect
+          (progn
+            (let ((dry (sprite-mcp-tools--cleanup-stale nil)))
+              (should (= 1 (length (plist-get dry :found))))
+              (should (map-elt mcpkit-proxy--routes "work.3.old"))
+              (should (gethash "work.3.old" sprite-mcp-tools--directories))
+              (should (file-directory-p stale-dir)))
+            (let ((res (sprite-mcp-tools--cleanup-stale '(:dry_run :json-false))))
+              (should (= 1 (length (plist-get res :removed))))
+              (should-not (file-exists-p stale-dir))
+              (should-not (map-elt mcpkit-proxy--routes "work.3.old"))
+              (should-not (gethash "work.3.old" sprite-mcp-tools--directories))
+              (should (file-symlink-p sym-dir))
+              (should (file-directory-p sym-target))))
+        (mcpkit-proxy-unregister-route "work.3.old")
+        (delete-directory sym-target t)))))
+
 ;;;; Integration (real daemons)
 
 ;;;; Proxy routes
